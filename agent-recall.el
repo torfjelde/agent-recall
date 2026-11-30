@@ -2779,18 +2779,20 @@ set to `ask'."
                                    metadata ", "))))
          (_ t))))
 
-(defun agent-recall--config-with-preferences (config metadata)
+(defun agent-recall--config-with-preferences (config metadata &optional allowed-p)
   "Return CONFIG with model/mode overrides from METADATA prepended.
 The overrides are closures that agent-shell calls during session
 init; each validates the saved id against what the live session
 actually offers and returns nil (skipping the step) when the id is
-no longer available, so a stale id can never stall initialization."
+no longer available, so a stale id can never stall initialization.
+When supplied, predicate ALLOWED-P must also permit restoration."
   (when-let* ((model (alist-get 'model metadata)))
     (setq config
           (append
            `((:default-model-id
               . ,(lambda ()
-                   (if (and (fboundp 'agent-shell--get-available-models)
+                   (if (and (or (not allowed-p) (funcall allowed-p))
+                            (fboundp 'agent-shell--get-available-models)
                             (seq-find (lambda (m)
                                         (equal (map-elt m :model-id) model))
                                       (agent-shell--get-available-models
@@ -2805,7 +2807,8 @@ no longer available, so a stale id can never stall initialization."
           (append
            `((:default-session-mode-id
               . ,(lambda ()
-                   (if (and (fboundp 'agent-shell--get-available-modes)
+                   (if (and (or (not allowed-p) (funcall allowed-p))
+                            (fboundp 'agent-shell--get-available-modes)
                             (seq-find (lambda (m)
                                         (equal (map-elt m :id) mode))
                                       (agent-shell--get-available-modes
@@ -2881,6 +2884,318 @@ A failed resume may create a different session; keep its own transcript."
       (setq token (agent-shell-subscribe-to
                    :shell-buffer shell-buffer :event 'init-session
                    :on-event #'initialized)))))
+
+;;;; Programmatic session resumption
+
+(cl-defstruct (agent-recall-resume-operation
+               (:constructor agent-recall--make-resume-operation))
+  "An asynchronous resume operation.  Treat its slots as read-only.
+Public observations are `buffer', `session-id', `status', `error',
+`reused-p' and `warnings', accessed with the corresponding
+`agent-recall-resume-operation-' functions.  STATUS is `pending',
+`succeeded', `failed' or `cancelled'.  ERROR is nil or a plist with
+`:reason', `:message' and, when available, `:actual-session-id'.
+WARNINGS holds errors from restore hooks or completion callbacks."
+  buffer session-id (status 'pending) error reused-p warnings
+  config directory transcript-file metadata restore-p
+  on-success on-failure subscription timer returned-p restoring-p)
+
+(defun agent-recall--resume-warning (operation err)
+  "Record ERR from a user callback on OPERATION without disrupting ACP."
+  (push err (agent-recall-resume-operation-warnings operation))
+  (message "agent-recall: resume callback: %s" (error-message-string err)))
+
+(defun agent-recall--resume-callback (operation)
+  "Deliver OPERATION's terminal callback, once and outside event dispatch."
+  (when-let* ((callback (if (eq (agent-recall-resume-operation-status operation)
+                               'succeeded)
+                           (agent-recall-resume-operation-on-success operation)
+                         (agent-recall-resume-operation-on-failure operation))))
+    (condition-case err
+        (funcall callback operation)
+      ((error quit) (agent-recall--resume-warning operation err)))))
+
+(defun agent-recall--resume-release (operation)
+  "Release OPERATION's event subscription and deadline."
+  (when-let* ((subscription
+               (agent-recall-resume-operation-subscription operation)))
+    (when-let* ((buffer (agent-recall-resume-operation-buffer operation))
+                ((buffer-live-p buffer)))
+      (with-current-buffer buffer
+        (agent-shell-unsubscribe :subscription subscription)))
+    (setf (agent-recall-resume-operation-subscription operation) nil))
+  (when-let* ((timer (agent-recall-resume-operation-timer operation)))
+    (cancel-timer timer)
+    (setf (agent-recall-resume-operation-timer operation) nil)))
+
+(defun agent-recall--resume-fail (operation reason message &optional actual-id)
+  "Fail pending OPERATION with REASON, MESSAGE and optional ACTUAL-ID."
+  (when (eq (agent-recall-resume-operation-status operation) 'pending)
+    (agent-recall--resume-release operation)
+    (setf (agent-recall-resume-operation-status operation)
+          (if (eq reason 'cancelled) 'cancelled 'failed)
+          (agent-recall-resume-operation-error operation)
+          (list :reason reason :message message :actual-session-id actual-id))
+    (when (agent-recall-resume-operation-returned-p operation)
+      (run-at-time 0 nil #'agent-recall--resume-callback operation))))
+
+(defun agent-recall-resume-cancel (operation)
+  "Cancel pending resume OPERATION and return it.
+Report cancellation through its failure callback.  Remove Recall's
+observers and prevent later metadata restoration or transcript attachment.
+Leave the shell and any ACP request running for inspection; cancellation
+does not undo a remote resume.  Killing the shell is the caller's choice.
+Calling this on a terminal operation has no effect."
+  (unless (agent-recall-resume-operation-p operation)
+    (user-error "Not a Recall resume operation: %S" operation))
+  (agent-recall--resume-fail operation 'cancelled "Resume observation cancelled")
+  operation)
+
+(defun agent-recall--resume-restore (operation)
+  "Apply OPERATION's post-initialization restoration to its verified shell."
+  (let ((buffer (agent-recall-resume-operation-buffer operation))
+        (metadata (agent-recall-resume-operation-metadata operation)))
+    ;; An explicitly reused live shell keeps its current preferences and file.
+    (unless (agent-recall-resume-operation-reused-p operation)
+      (when (agent-recall-resume-operation-restore-p operation)
+        (when-let* ((effort (alist-get 'effort metadata)))
+          (condition-case err
+              (with-current-buffer buffer
+                (when (and (fboundp 'agent-shell--get-available-thought-levels)
+                           (seq-find (lambda (v) (equal (map-elt v :value) effort))
+                                     (agent-shell--get-available-thought-levels
+                                      agent-shell--state)))
+                  (agent-shell--config-option-set-thought-level-id
+                   :thought-level-id effort
+                   :on-failure
+                   (lambda (&rest err)
+                     (agent-recall--resume-warning
+                      operation (list 'error (format "Effort restoration: %S" err)))))))
+            ((error quit) (agent-recall--resume-warning operation err))))
+        (dolist (function agent-recall-restore-functions)
+          (when (and (buffer-live-p buffer)
+                     (eq (agent-recall-resume-operation-status operation) 'pending))
+            (condition-case err
+                (with-current-buffer buffer (funcall function metadata buffer))
+              ((error quit) (agent-recall--resume-warning operation err)))))))))
+
+(defun agent-recall--resume-finish (operation)
+  "Finish OPERATION after restoration, rechecking its native identity."
+  (when (eq (agent-recall-resume-operation-status operation) 'pending)
+    (let* ((buffer (agent-recall-resume-operation-buffer operation))
+           (actual-id (and (buffer-live-p buffer)
+                           (agent-shell-session-id :shell-buffer buffer))))
+      (cond
+       ((not (buffer-live-p buffer))
+        (agent-recall--resume-fail operation 'shell-closed "Restore hook closed shell"))
+       ((not (equal actual-id (agent-recall-resume-operation-session-id operation)))
+        (agent-recall--resume-fail operation 'different-session
+                                   "Restore hook changed the session" actual-id))
+       (t
+        (unless (agent-recall-resume-operation-reused-p operation)
+          (when-let* ((file (agent-recall-resume-operation-transcript-file operation)))
+            (with-current-buffer buffer (setq-local agent-shell--transcript-file file))))
+        (setf (agent-recall-resume-operation-status operation) 'succeeded)
+        (when (agent-recall-resume-operation-returned-p operation)
+          (run-at-time 0 nil #'agent-recall--resume-callback operation)))))))
+
+(defun agent-recall--resume-check (operation)
+  "Complete OPERATION once its initialized shell has the requested identity."
+  (when (and (eq (agent-recall-resume-operation-status operation) 'pending)
+             (not (agent-recall-resume-operation-restoring-p operation)))
+    (let ((buffer (agent-recall-resume-operation-buffer operation)))
+      (if (not (buffer-live-p buffer))
+          (agent-recall--resume-fail operation 'shell-closed "Resume shell was closed")
+        (with-current-buffer buffer
+          (let ((actual-id (agent-shell-session-id :shell-buffer buffer)))
+            (cond
+             ((and actual-id
+                   (not (equal actual-id
+                               (agent-recall-resume-operation-session-id operation))))
+              (agent-recall--resume-fail
+               operation 'different-session "Agent initialized a different session" actual-id))
+             ((and actual-id
+                   (agent-shell-initialized-p :shell-buffer buffer)
+                   (not (map-elt agent-shell--state :pending-restore)))
+              (agent-recall--resume-release operation)
+              (setf (agent-recall-resume-operation-restoring-p operation) t)
+              (agent-recall--resume-restore operation)
+              (agent-recall--resume-finish operation)))))))))
+
+(defun agent-recall--resume-event (operation event)
+  "Observe EVENT while OPERATION is pending."
+  (when (eq (agent-recall-resume-operation-status operation) 'pending)
+    (pcase (map-elt event :event)
+      ('clean-up
+       (agent-recall--resume-fail operation 'shell-closed "Resume shell was closed"))
+      ('session-selection-cancelled (agent-recall-resume-cancel operation))
+      ('error
+       (agent-recall--resume-fail
+        operation 'agent-error (or (map-nested-elt event '(:data :message))
+                                  "Agent initialization failed")))
+      ('init-handshake
+       (unless (or (map-elt agent-shell--state :supports-session-load)
+                   (map-elt agent-shell--state :supports-session-resume))
+         (agent-recall--resume-fail operation 'unsupported
+                                    "Agent supports neither session/load nor session/resume")))
+      ((or 'init-session 'session-restored 'init-finished)
+       (agent-recall--resume-check operation)))))
+
+(defvar-local agent-recall--resume-original-config nil
+  "Original explicit config of a shell started by the public resume API.")
+
+(defvar-local agent-recall--resume-effective-config nil
+  "Effective config at launch, for detecting later changes before reuse.")
+
+;;;###autoload
+(cl-defun agent-recall-resume-session
+    (&key session-id config directory transcript-file metadata
+          (restore-preferences 'default) reuse-buffer display (timeout 60)
+          on-success on-failure)
+  "Resume SESSION-ID using explicit CONFIG and DIRECTORY without pickers.
+Return an `agent-recall-resume-operation' immediately.  Its public
+`agent-recall-resume-operation-buffer' accessor exposes the shell.
+CONFIG is an `agent-shell-make-agent-config' alist; DIRECTORY must
+exist and is passed as the exact execution directory.  Transcript
+headers never override either input.  No user task is submitted.
+
+TRANSCRIPT-FILE is optional and must be readable when supplied.
+Attach it only after successful initialization and history replay,
+if `agent-recall-resume-continue-transcript' was non-nil at launch.
+Without it, the shell uses its own new transcript.
+
+METADATA is an optional saved alist.  Never look it up by bare ID
+implicitly: callers validate agent/scope/backend before supplying it.
+RESTORE-PREFERENCES is t or nil, or `default' to honor
+`agent-recall-resume-restore-preferences'.  With metadata, `ask'
+requires an explicit t/nil decision before calling this API.
+Model/mode preferences apply during bootstrap; effort and custom
+`agent-recall-restore-functions' run only after verified success.
+
+REUSE-BUFFER explicitly selects an already initialized shell with
+matching ID, config and directory.  Never search for a shell by bare
+ID.  Reused shells keep their current preferences and transcript.
+Callers remain responsible for full agent/scope/backend validation
+and retaining pending operations to avoid duplicate launches.
+
+DISPLAY nil leaves windows alone, t displays via Recall, or a
+function receives the shell buffer.  TIMEOUT is seconds (default 60),
+or nil for no deadline.  `agent-recall-resume-cancel' stops observation
+without killing the shell or undoing remote effects.
+
+ON-SUCCESS and ON-FAILURE receive the terminal operation, once, on a
+later timer tick (never before this function returns).  Success means
+the requested native ID is active, initialization/replay have settled,
+and post-init restore hooks have run.  Hook errors are recorded in
+the operation's warnings; asynchronous effort updates may still be
+pending.  Verify the ID with public `agent-shell-session-id'.
+
+Invalid inputs signal `user-error' before launch.  Runtime failures
+set status `failed' and an error plist with a `:reason':
+`launch-error', `agent-error', `unsupported', `different-session',
+`shell-closed', `display-error' or `timeout'.  Cancellation sets
+status `cancelled' and reason `cancelled'.  Agent-shell may still
+fall back to another/new session; this is never reported as success
+or given the old transcript/custom restore data.  Failed/cancelled
+shells are retained.  Terminal operations ignore late events.
+
+This API requires public initialization/event accessors in `agent-shell'
+and a starter accepting `:cwd' (qualified with agent-shell 0.99.5)."
+  (unless (and (stringp session-id) (not (string-empty-p (string-trim session-id))))
+    (user-error "SESSION-ID must be a nonempty native ID string"))
+  (unless (and (proper-list-p config) config
+               (seq-every-p #'consp config)
+               (functionp (map-elt config :client-maker)))
+    (user-error "CONFIG must be an explicit agent-shell config with a client maker"))
+  (unless (and (stringp directory) (file-directory-p directory))
+    (user-error "DIRECTORY must be an existing execution directory"))
+  (setq directory (file-name-as-directory (expand-file-name directory)))
+  (when transcript-file
+    (unless (and (stringp transcript-file) (file-readable-p transcript-file)
+                 (not (file-directory-p transcript-file)))
+      (user-error "TRANSCRIPT-FILE must be a readable file"))
+    (setq transcript-file (expand-file-name transcript-file)))
+  (unless (and (proper-list-p metadata) (seq-every-p #'consp metadata))
+    (user-error "METADATA must be an alist"))
+  (unless (memq restore-preferences '(default t nil))
+    (user-error "RESTORE-PREFERENCES must be default, t or nil"))
+  (when (eq restore-preferences 'default)
+    (setq restore-preferences agent-recall-resume-restore-preferences))
+  (when (and metadata (eq restore-preferences 'ask))
+    (user-error "Resolve preference restoration before calling: supply t or nil"))
+  (dolist (function (list on-success on-failure (unless (eq display t) display)))
+    (unless (or (null function) (functionp function))
+      (user-error "Display and completion callbacks must be functions")))
+  (unless (or (null timeout) (and (numberp timeout) (> timeout 0)))
+    (user-error "TIMEOUT must be positive seconds or nil"))
+  (dolist (function '(agent-shell-session-id agent-shell-initialized-p
+                     agent-shell-subscribe-to agent-shell-unsubscribe))
+    (unless (fboundp function)
+      (user-error "Update agent-shell: missing public API %s" function)))
+  (when reuse-buffer
+    (unless (and (buffer-live-p reuse-buffer)
+                 (with-current-buffer reuse-buffer
+                   (and (derived-mode-p 'agent-shell-mode)
+                        (agent-shell-initialized-p :shell-buffer reuse-buffer)
+                        (equal session-id (agent-shell-session-id :shell-buffer reuse-buffer))
+                        (file-equal-p directory default-directory)
+                        (let ((live-config (agent-shell-get-config reuse-buffer)))
+                          (if agent-recall--resume-original-config
+                              (and (equal config agent-recall--resume-original-config)
+                                   (equal live-config agent-recall--resume-effective-config))
+                            (equal config live-config)))
+                        (not (map-elt agent-shell--state :pending-restore)))))
+      (user-error "REUSE-BUFFER must be an initialized shell with matching ID/config/directory")))
+  (let* ((restore (and metadata restore-preferences))
+         (operation (agent-recall--make-resume-operation
+                     :session-id session-id :config config :directory directory
+                     :metadata (copy-tree metadata) :restore-p restore
+                     :transcript-file (and agent-recall-resume-continue-transcript transcript-file)
+                     :reused-p (and reuse-buffer t)
+                     :on-success on-success :on-failure on-failure)))
+    (condition-case err
+        (let* ((default-directory directory)
+               (buffer (or reuse-buffer
+                           (agent-shell--start
+                            :config (if restore
+                                        (agent-recall--config-with-preferences
+                                         config metadata
+                                         (lambda ()
+                                           (and (not (memq (agent-recall-resume-operation-status operation)
+                                                           '(failed cancelled)))
+                                                (equal session-id (agent-shell-session-id)))))
+                                      config)
+                            :cwd directory :session-id session-id
+                            :session-strategy 'new :no-focus t :new-session t))))
+          (setf (agent-recall-resume-operation-buffer operation) buffer)
+          (unless (buffer-live-p buffer) (error "Agent-shell returned no live shell"))
+          (unless reuse-buffer
+            (with-current-buffer buffer
+              (setq-local agent-recall--resume-original-config (copy-tree config)
+                          agent-recall--resume-effective-config
+                          (copy-tree (agent-shell-get-config buffer)))))
+          (setf (agent-recall-resume-operation-subscription operation)
+                (agent-shell-subscribe-to
+                 :shell-buffer buffer :on-event
+                 (lambda (event) (agent-recall--resume-event operation event))))
+          (when timeout
+            (setf (agent-recall-resume-operation-timer operation)
+                  (run-at-time timeout nil #'agent-recall--resume-fail
+                               operation 'timeout "Resume initialization timed out")))
+          (when display
+            (condition-case display-error
+                (funcall (if (eq display t) #'agent-recall--display-buffer display) buffer)
+              (error
+               (agent-recall--resume-fail operation 'display-error
+                                          (error-message-string display-error)))))
+          ;; Covers initialized reuse and starters completing synchronously.
+          (agent-recall--resume-check operation))
+      (quit (agent-recall-resume-cancel operation))
+      (error (agent-recall--resume-fail operation 'launch-error (error-message-string err))))
+    (setf (agent-recall-resume-operation-returned-p operation) t)
+    (unless (eq (agent-recall-resume-operation-status operation) 'pending)
+      (run-at-time 0 nil #'agent-recall--resume-callback operation))
+    operation))
 
 (defun agent-recall--start-resume (session-id &optional transcript-file)
   "Resume SESSION-ID using agent-shell, skipping shell picker.

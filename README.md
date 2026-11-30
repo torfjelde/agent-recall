@@ -347,14 +347,15 @@ agent-shell supports two ACP methods for resuming sessions:
 - **`session/resume`** — reconnects to the session server-side but does **not** return previous messages to the buffer
 - **`session/load`** — reconnects and **returns previous messages**, so you can see the full conversation history in the buffer
 
-To get previous messages when resuming, set:
+To show the last exchange when resuming, set this agent-shell option:
 
 ```elisp
-;; Note that this is an agent-shell variable, NOT a part of agent-recall
-(setq agent-shell-prefer-session-resume nil)
+(setq agent-shell-session-restore-verbosity 'last)
 ```
 
-This tells agent-shell to use `session/load` instead of `session/resume` when both are available.
+Other values are `first-last` (first and last exchanges), `full` (all history),
+and `minimal` (session information only, the default). History display requires
+the agent to support `session/load`.
 
 ### Backfilling session IDs
 
@@ -534,13 +535,110 @@ The skill automatically searches summaries first and falls back to raw transcrip
 
 ### Programmatic API
 
-These functions are designed for use from `emacsclient --eval`:
+These search functions can also be used from `emacsclient --eval`:
 
 | Function | Description |
 |----------|-------------|
 | `(agent-recall-search-string QUERY)` | Search transcripts, return results as string |
 | `(agent-recall-search-summaries-string QUERY)` | Search summary files only |
 | `(agent-recall-list-projects-string)` | List indexed projects and transcript counts |
+
+#### Resume a known native session
+
+`agent-recall-resume-session` is a noninteractive, asynchronous entry point for
+integrations. Supply an explicit agent-shell configuration and execution
+directory; neither transcript headers nor project detection replace them.
+No profile/session picker is opened and no user task is sent. A transcript is
+optional, so a session can be resumed even when its transcript is unavailable.
+
+```elisp
+(setq my-resume
+      (agent-recall-resume-session
+       :session-id native-id
+       :config selected-agent-config
+       :directory "/path/to/code/"
+       :transcript-file transcript-path ; optional; omit if unavailable
+       :metadata validated-metadata    ; optional saved preferences/custom data
+       :display nil                    ; leave window layout and focus alone
+       :timeout 60
+       :on-success
+       (lambda (operation)
+         (let ((shell (agent-recall-resume-operation-buffer operation)))
+           ;; Ready to verify identity and restore the caller's associations.
+           (message "Resumed %s" (agent-shell-session-id :shell-buffer shell))))
+       :on-failure
+       (lambda (operation)
+         (message "Resume failed: %S"
+                  (agent-recall-resume-operation-error operation))))))
+```
+
+The keyword signature is:
+
+```elisp
+(agent-recall-resume-session
+ :session-id ID :config CONFIG :directory DIRECTORY
+ :transcript-file FILE :metadata ALIST :restore-preferences 'default
+ :reuse-buffer BUFFER :display POLICY :timeout SECONDS
+ :on-success FUNCTION :on-failure FUNCTION)
+```
+
+- The returned `agent-recall-resume-operation` exposes its shell immediately
+  through `agent-recall-resume-operation-buffer` (nil if launch failed before
+  a shell was returned). Read `agent-recall-resume-operation-status` for
+  `pending`, `succeeded`, `failed`, or `cancelled`;
+  `agent-recall-resume-operation-session-id` is the requested ID.
+- New-shell ordering is: validate inputs, start the explicit config/directory,
+  initialize and replay history, verify the actual native ID, restore effort
+  and custom data, attach the original transcript, then report success.
+  `agent-shell-initialized-p` and `agent-shell-session-id` are public accessors
+  for independent verification. Bootstrap model/mode preferences are guarded
+  against cancellation and different-ID fallback. Effort updates are
+  asynchronous and may finish after success.
+- Each terminal callback receives the operation exactly once, on a later timer
+  tick after the API returns. Restore-hook/callback errors are isolated in
+  `agent-recall-resume-operation-warnings`; success still means the native
+  session resumed, even if a custom hook failed. Ordinary interactive resume
+  commands retain their existing behavior and hook timing.
+- Invalid inputs signal `user-error` before launch. Runtime errors are reported
+  through the failure callback and `agent-recall-resume-operation-error`, a
+  plist containing `:reason`, `:message`, and `:actual-session-id` when known.
+  Reasons are `launch-error`, `agent-error`, `unsupported`, `different-session`,
+  `shell-closed`, `display-error`, `timeout`, or `cancelled`. Agent-shell may
+  still create a fallback session after an unsupported/failed resume; it is
+  never accepted as success or attached to the old transcript/custom data.
+- `(agent-recall-resume-cancel my-resume)` removes Recall's observers and
+  prevents later restoration. Cancellation, timeout and other failures retain
+  the shell for inspection. They do not abort an ACP request, undo remote
+  effects, or kill a reused shell. Terminal operations ignore late events.
+- Metadata is **never looked up implicitly by bare native ID**. Validate the
+  full agent, native-ID scope and backend identity before passing `:metadata`.
+  Callers may use `agent-recall-metadata` to read the saved alist, then filter
+  or reject it. Supplied metadata honors `agent-recall-resume-restore-preferences`;
+  pass `:restore-preferences t` or `nil` to override it. When the option is
+  `ask`, callers must obtain the decision themselves and pass that boolean.
+  Omitting metadata restores no saved preferences or custom data.
+- There is no implicit shell search. By default every call starts a new shell;
+  retain the pending operation to avoid duplicate launches. An explicit
+  `:reuse-buffer` must already be initialized with matching native ID, config
+  and directory. For API-created shells, compare the original input config;
+  also reject changes to the live config since launch. For other shells,
+  compare the live config. Reuse leaves the live preferences and
+  transcript untouched. `agent-recall-resume-operation-reused-p` reports it.
+  Callers still validate full agent/scope/backend identity before choosing a
+  buffer or transcript; matching IDs alone do not establish that identity.
+- A supplied transcript must exist and be readable. It is continued only if
+  `agent-recall-resume-continue-transcript` was non-nil at launch. Omitting it,
+  or disabling that option, keeps the new shell's own transcript. Replayed
+  history is never appended to the original archive.
+- `:display nil` is the default; `t` uses Recall's usual display behavior, or
+  supply a function receiving the shell to control windows and focus yourself.
+  `:timeout` defaults to 60 seconds; nil disables the deadline. Completion
+  callbacks run in the Emacs event loop, so batch callers must service timers
+  and process output while waiting.
+
+This API is qualified against agent-shell 0.99.5 with its public initialization,
+session-ID and subscription accessors and its internal starter's explicit
+`:cwd` support. Older installations without these capabilities need an update.
 
 ## Contributing
 
@@ -555,6 +653,8 @@ emacs -Q --batch -l test/run-tests.el
 
 For other package managers, add those dependencies to `load-path` before loading
 the runner. The runner uses source files unless byte-compiled files are present.
+Resume transport tests use a disposable local ACP peer and require `python3`;
+they skip when it is unavailable and need no credentials, model, or network.
 CI runs the suite both ways on Emacs 29.1, 29.4, and 30.1, alongside package-lint,
 checkdoc, and strict compilation of both Lisp modules. The three real-minibuffer
 tests in `test/test-picker-integration.el` require interactive Emacs and are

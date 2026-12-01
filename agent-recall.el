@@ -102,6 +102,7 @@
 (defvar ivy-last)
 (defvar ivy-update-fns-alist)
 (defvar ivy-unwind-fns-alist)
+(defvar embark-general-map)
 (defvar embark-keymap-alist)
 (declare-function agent-shell-select-config "agent-shell"
                   (&key prompt))
@@ -3972,12 +3973,16 @@ Results are displayed in the `*agent-recall-backfill*' buffer."
     map)
   "Embark actions for agent-recall transcript candidates.")
 
-(defun agent-recall--setup-embark ()
-  "Register embark actions for agent-recall transcript candidates."
-  (when (bound-and-true-p embark-keymap-alist)
+(defun agent-recall--setup-embark (&optional _file)
+  "Register Embark actions for agent-recall transcript candidates.
+The optional _FILE argument is ignored, for `after-load-functions'."
+  (when (featurep 'embark)
+    (set-keymap-parent agent-recall-transcript-embark-map embark-general-map)
     (add-to-list 'embark-keymap-alist
-                 '(agent-recall-transcript . agent-recall-transcript-embark-map))))
+                 '(agent-recall-transcript . agent-recall-transcript-embark-map))
+    (remove-hook 'after-load-functions #'agent-recall--setup-embark)))
 
+(add-hook 'after-load-functions #'agent-recall--setup-embark)
 (agent-recall--setup-embark)
 
 ;;; ====================================================================

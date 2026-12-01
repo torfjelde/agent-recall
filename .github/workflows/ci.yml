@@ -29,7 +29,7 @@ jobs:
             (package-initialize)
             (package-refresh-contents)
             (package-install 'package-lint)
-            (dolist (dependency '(agent-shell consult vertico evil))
+            (dolist (dependency '(agent-shell consult vertico evil embark))
               (package-install dependency)))"
 
       - name: Run ERT from source

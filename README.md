@@ -259,6 +259,19 @@ If you use [embark](https://github.com/oantolin/embark), agent-recall registers 
 | `o` | Open transcript in other window |
 | `r` | Resume session (switches to existing buffer if already running) |
 | `R` | Force resume session (always starts a new buffer) |
+| `k` | Catalogue session with a note and tags |
+
+The standard Embark actions are available too.  Use `embark-act SPC` to
+mark or unmark a candidate, move to another result, and repeat.  Then use
+`embark-act A` and choose an action to apply it to every marked transcript
+(for example, `r` to resume them).  With no candidates marked, `A` acts on
+all current candidates.  Catalogue action `k` prompts separately for each
+session.
+
+Use `embark-act S` to collect the selection into an Embark Collect buffer,
+or `embark-act E` to export it (this transcript category uses Collect by
+default).  In a Collect buffer, `a SPC` toggles a mark and `A` acts on the
+marked candidates.
 
 ### Transcript mode
 
@@ -644,8 +657,8 @@ session-ID and subscription accessors and its internal starter's explicit
 
 Issues and pull requests welcome at https://github.com/Marx-A00/agent-recall.
 
-With agent-shell, Consult, Vertico, and Evil installed through `package.el`,
-run the automated tests from the repository root:
+With agent-shell, Consult, Vertico, Evil, and Embark installed through
+`package.el`, run the automated tests from the repository root:
 
 ```bash
 emacs -Q --batch -l test/run-tests.el

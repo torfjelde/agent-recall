@@ -148,6 +148,34 @@ STATE should be an alist matching the shape of `agent-shell--state'."
 ;; Resume routing tests (mock side effects)
 ;; ---------------------------------------------------------------------------
 
+(ert-deftest test-resume-current-respects-agent-shell-display-action ()
+  "Use the configured window, allowing display alist rules to override it."
+  (with-fake-agent-shell-buffer shell-buf
+      `((:session . ((:id . ,test-session-id))))
+    (with-temp-buffer
+      (setq-local agent-recall--transcript-session-id test-session-id)
+      (let ((transcript (current-buffer))
+            (agent-shell-prefer-viewport-interaction nil)
+            (agent-shell-display-action '(display-buffer-same-window))
+            (display-buffer-overriding-action nil)
+            (display-buffer-base-action nil))
+        (dolist (override '(nil t))
+          (save-window-excursion
+            (delete-other-windows)
+            (set-window-buffer (selected-window) transcript)
+            (let* ((origin (selected-window))
+                   (other (split-window-right))
+                   (display-buffer-alist
+                    (when override
+                      '(((derived-mode . agent-shell-mode)
+                         (display-buffer-use-some-window)
+                         (inhibit-same-window . t))))))
+              (agent-recall-resume-current)
+              (should (eq (selected-window) (if override other origin)))
+              (should (eq (window-buffer (selected-window)) shell-buf))
+              (should (eq (window-buffer (if override origin other))
+                          transcript)))))))))
+
 (defmacro with-resume-tracking (&rest body)
   "Run BODY with resume and display functions tracked.
 Binds `resumed' and `displayed' to the args each was called with."

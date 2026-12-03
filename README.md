@@ -298,6 +298,19 @@ There are two ways to resume a past session:
 
 If the session is already running in an agent-shell buffer, `M-x agent-recall-resume-current` will switch to that buffer instead of starting a new one. Run `M-x agent-recall-force-resume-current` to force a fresh resume regardless.
 
+Window placement follows `agent-shell-display-action`, with
+`display-buffer-alist` taking precedence. For example, to display resumed
+shells to the right of the selected window:
+
+```elisp
+(setq agent-shell-display-action
+      '((display-buffer-in-direction)
+        (direction . right)))
+```
+
+When `agent-shell-prefer-viewport-interaction` is non-nil, Recall uses
+agent-shell's viewport display instead.
+
 Requires agent-shell to be loaded.
 
 UUID session IDs and OpenCode's `ses_` session IDs are supported in both

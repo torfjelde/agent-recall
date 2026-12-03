@@ -2683,11 +2683,11 @@ and files in `agent-recall-extra-transcript-dirs'."
 
 (defun agent-recall--display-buffer (buffer)
   "Display agent-shell BUFFER respecting viewport preferences.
-Window placement for the non-viewport path is controlled by
-`display-buffer-alist'."
+Window placement for the non-viewport path follows
+`agent-shell-display-action', with `display-buffer-alist' taking precedence."
   (if (bound-and-true-p agent-shell-prefer-viewport-interaction)
       (agent-shell-viewport--show-buffer :shell-buffer buffer)
-    (pop-to-buffer buffer)))
+    (pop-to-buffer buffer agent-shell-display-action)))
 
 (defun agent-recall-resume-current ()
   "Resume this transcript's session, or switch to its existing buffer."

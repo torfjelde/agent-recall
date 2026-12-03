@@ -49,6 +49,7 @@
       (agent-recall-transcript-mode 1)
       (evil-local-mode 1)
       (should (eq (key-binding (kbd "r")) #'agent-recall-resume-current))
+      (should (eq (key-binding (kbd "n")) #'agent-recall-continue-from-transcript))
       (should (eq (key-binding (kbd "q")) #'agent-recall-quit-transcript)))))
 
 (ert-deftest test-transcript-mode-global-enable-does-not-break-evil ()
@@ -87,6 +88,7 @@ buffer is left without evil and in `fundamental-mode'."
       (agent-recall-transcript-mode 1)
       (dolist (binding '(("r" . agent-recall-resume-current)
                          ("R" . agent-recall-force-resume-current)
+                         ("n" . agent-recall-continue-from-transcript)
                          ("c" . agent-recall-clean-view)
                          ("b" . agent-recall-browse-from-transcript)
                          ("s" . agent-recall-catalogue)

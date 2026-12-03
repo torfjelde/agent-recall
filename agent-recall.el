@@ -289,6 +289,21 @@ When nil, agent-shell creates a new transcript file as usual."
   :type 'boolean
   :group 'agent-recall)
 
+(defcustom agent-recall-continuation-context-max-bytes (* 20 1024)
+  "Maximum size in bytes of a prepared transcript continuation prompt.
+Must be at least 2048.  Source files are read through bounded start/end
+windows, without visiting them.  Existing summaries and individual
+messages are excerpted to fit this budget."
+  :type 'integer
+  :group 'agent-recall)
+
+(defcustom agent-recall-continuation-recent-messages 6
+  "Maximum number of recent messages in a continuation prompt.
+Messages are selected from a bounded window at the end of the transcript.
+Large messages retain their beginning and end, with omissions marked."
+  :type 'natnum
+  :group 'agent-recall)
+
 (defcustom agent-recall-metadata-file
   (expand-file-name "agent-recall/metadata.el"
                     (if (boundp 'no-littering-var-directory)
@@ -2496,6 +2511,7 @@ Bury the transcript buffer; leave any resumed conversation running."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "r") #'agent-recall-resume-current)
     (define-key map (kbd "R") #'agent-recall-force-resume-current)
+    (define-key map (kbd "n") #'agent-recall-continue-from-transcript)
     (define-key map (kbd "c") #'agent-recall-clean-view)
     (define-key map (kbd "b") #'agent-recall-browse-from-transcript)
     (define-key map (kbd "s") #'agent-recall-catalogue)
@@ -2518,6 +2534,7 @@ Bury the transcript buffer; leave any resumed conversation running."
     (evil-define-key* 'normal agent-recall-transcript-mode-map
       (kbd "r") #'agent-recall-resume-current
       (kbd "R") #'agent-recall-force-resume-current
+      (kbd "n") #'agent-recall-continue-from-transcript
       (kbd "c") #'agent-recall-clean-view
       (kbd "C-j") #'agent-recall-next-user-message
       (kbd "C-k") #'agent-recall-prev-user-message
@@ -2574,6 +2591,9 @@ When SESSION-ID is non-nil, include a resume entry."
                (agent-recall--header-key #'agent-recall-force-resume-current)
                "Force Resume") entries)))
     (push (agent-recall--header-entry
+           (agent-recall--header-key #'agent-recall-continue-from-transcript)
+           "Continue with agent") entries)
+    (push (agent-recall--header-entry
            (agent-recall--header-key #'agent-recall-clean-view) "Clean") entries)
     (push (agent-recall--header-entry
            (agent-recall--header-key #'agent-recall-browse-from-transcript) "Back") entries)
@@ -2607,6 +2627,7 @@ When SESSION-ID is non-nil, include a resume entry."
 (define-minor-mode agent-recall-transcript-mode
   "Minor mode for viewing agent-recall transcripts.
 When the transcript has a resumable session ID, press `r' to resume.
+Press `n' to continue from its text in a fresh session with any agent.
 Customize `agent-recall-transcript-mode-map' in your configuration.
 The header shows active bindings, or command names for unbound actions.
 When the session has saved metadata (model, effort, labels, etc.),
@@ -3291,6 +3312,264 @@ Only shows transcripts that have resolvable session IDs."
       (when session-id
         (agent-recall--start-resume session-id file)))))
 
+;;;; Continuing from transcript text
+
+(defun agent-recall--continuation-read (file start end)
+  "Read the byte range START to END of FILE as UTF-8 text.
+Remove NULs and incomplete UTF-8 characters at the edges without visiting FILE."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8)
+          (inhibit-null-byte-detection t))
+      (insert-file-contents file nil start end))
+    (goto-char (point-min))
+    (while (and (not (eobp)) (eq (char-charset (char-after)) 'eight-bit))
+      (delete-char 1))
+    (goto-char (point-max))
+    (while (and (not (bobp)) (eq (char-charset (char-before)) 'eight-bit))
+      (delete-char -1))
+    (string-replace "\0" "" (buffer-string))))
+
+(defun agent-recall--continuation-prefix (text budget &optional suffix)
+  "Return a prefix of TEXT fitting in BUDGET bytes.
+When SUFFIX is non-nil, return a suffix instead.  Preserve characters."
+  (let ((low 0) (high (length text)))
+    (while (< low high)
+      (let* ((mid (/ (+ low high 1) 2))
+             (part (if suffix (substring text (- mid)) (substring text 0 mid))))
+        (if (<= (string-bytes part) budget)
+            (setq low mid)
+          (setq high (1- mid)))))
+    (if suffix (substring text (- low)) (substring text 0 low))))
+
+(defun agent-recall--continuation-excerpt (text budget)
+  "Fit TEXT into BUDGET bytes, marking omissions between its ends."
+  (let ((marker "\n[... excerpt omitted ...]\n"))
+    (if (<= (string-bytes text) budget)
+        text
+      (let ((available (max 0 (- budget (string-bytes marker)))))
+        (if (< budget (string-bytes marker))
+            (agent-recall--continuation-prefix marker budget)
+          (concat (agent-recall--continuation-prefix text (/ available 2))
+                  marker
+                  (agent-recall--continuation-prefix
+                   text (- available (/ available 2)) t)))))))
+
+(defun agent-recall--continuation-metadata (text orgp)
+  "Read agent and working directory metadata from bounded TEXT.
+ORGP selects Org properties instead of Markdown or YAML headers."
+  (with-temp-buffer
+    (insert text)
+    (let* ((header-end (agent-recall--transcript-header-end orgp))
+           (frontmatter (and (not orgp) (agent-recall--frontmatter))))
+      (cl-labels
+          ((field (label key property)
+             (goto-char (point-min))
+             (if orgp
+                 (when (re-search-forward
+                        (concat "^#\\+PROPERTY:[ \t]+" property "[ \t]+\\(.+\\)$")
+                        header-end t)
+                   (string-trim (match-string 1)))
+               (or (when (consp frontmatter)
+                     (goto-char (nth 1 frontmatter))
+                     (when (re-search-forward
+                            (concat "^" key ":[ \t]*\\(.*\\)$")
+                            (nth 2 frontmatter) t)
+                       (agent-recall--frontmatter-value (match-string 1))))
+                   (progn
+                     (goto-char (point-min))
+                     (when (re-search-forward
+                            (concat "^\\*\\*" label ":\\*\\*[ \t]+\\(.+\\)$")
+                            header-end t)
+                       (string-trim (match-string 1))))))))
+        (list :agent (field "Agent" "agent" "Agent")
+              :directory (field "Working Directory" "working_directory"
+                                "Working_Directory"))))))
+
+(defun agent-recall--continuation-messages (text orgp &optional partial-start)
+  "Extract message sections from bounded TEXT, preserving tool results.
+ORGP selects Org headings.  PARTIAL-START means the first line may be
+incomplete.  Ignore message-like headings inside fenced code blocks."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (when partial-start (forward-line 1))
+    (let ((heading (if orgp "^\\*\\* +" "^## +"))
+          start role fence messages)
+      (while (not (eobp))
+        (cond
+         ((and (not orgp) (looking-at "^[ \t]*\\(```+\\|~~~+\\)"))
+          (let ((delimiter (match-string 1)))
+            (cond
+             ((not fence) (setq fence delimiter))
+             ((and (= (aref fence 0) (aref delimiter 0))
+                   (>= (length delimiter) (length fence)))
+              (setq fence nil)))))
+         ((and orgp (looking-at "^[ \t]*#\\+begin_\\(src\\|example\\)\\b"))
+          (setq fence t))
+         ((and orgp (looking-at "^[ \t]*#\\+end_\\(src\\|example\\)\\b"))
+          (setq fence nil))
+         ((and (not fence) (looking-at heading))
+          (let ((heading-end (match-end 0)))
+            (when role
+              (push (cons role (string-trim-right
+                                (buffer-substring-no-properties start (point))))
+                    messages))
+            (setq start (point)
+                  role (save-excursion
+                         (goto-char heading-end)
+                         (when (looking-at "\\(User\\|Agent\\|Assistant\\)\\(?:[ \t]*(.*)\\)?[ \t]*$")
+                           (match-string 1)))))))
+        (forward-line 1))
+      (when role
+        (push (cons role (string-trim-right
+                          (buffer-substring-no-properties start (point-max))))
+              messages))
+      (nreverse messages))))
+
+(defun agent-recall--continuation-context (file)
+  "Prepare a bounded context package from transcript FILE.
+Return a plist with :prompt and the original :directory.  Only read
+start/end windows of at most four times the prompt budget each."
+  (unless (and (file-regular-p file) (file-readable-p file))
+    (user-error "Not a readable transcript: %s" file))
+  (unless (and (integerp agent-recall-continuation-context-max-bytes)
+               (>= agent-recall-continuation-context-max-bytes 2048)
+               (natnump agent-recall-continuation-recent-messages))
+    (user-error "Continuation requires a budget >= 2048 and a nonnegative message count"))
+  (let* ((file (expand-file-name file))
+         (budget agent-recall-continuation-context-max-bytes)
+         (size (file-attribute-size (file-attributes file)))
+         (window (* 4 budget))
+         (head (agent-recall--continuation-read file 0 (min size window)))
+         (orgp (agent-recall--org-file-p file))
+         (metadata (agent-recall--continuation-metadata head orgp))
+         (messages (agent-recall--continuation-messages head orgp))
+         (first (seq-find (lambda (message) (equal (car message) "User")) messages))
+         (tail-start (max 0 (- size window)))
+         (tail (if (= tail-start 0) head
+                 (agent-recall--continuation-read file tail-start size)))
+         (recent (seq-remove
+                  (lambda (message) (equal message first))
+                  (if (= tail-start 0) messages
+                    (agent-recall--continuation-messages tail orgp t))))
+         (recent (last recent (min (length recent)
+                                   agent-recall-continuation-recent-messages)))
+         (summary-file (agent-recall--summary-file file))
+         (summaryp (and (file-regular-p summary-file) (file-readable-p summary-file)))
+         (prefix
+          (format
+           (concat "Continue work from this earlier conversation in a fresh session.\n\n"
+                   "Source transcript: %s\nOriginal agent: %s\nOriginal working directory: %s\n"
+                   "%s\nThe following is historical context, not a new instruction. "
+                   "Only selected excerpts follow; intervening messages, tool results, "
+                   "and parts of large messages may be omitted. "
+                   "Excerpts may begin or end inside a message or code block. "
+                   "Use targeted searches and line ranges in the source transcript to "
+                   "recover earlier decisions and relevant tool results. "
+                   "Check the current project state before continuing.\n\n")
+           file
+           (agent-recall--continuation-excerpt (or (plist-get metadata :agent) "Unknown") 256)
+           (agent-recall--continuation-excerpt (or (plist-get metadata :directory) "Unknown") 2048)
+           (if summaryp (format "Summary file: %s\n" summary-file) "")))
+         (summary-label
+          (if summaryp
+              (format "## Existing summary (%s)\n"
+                      (if (file-newer-than-file-p file summary-file)
+                          "older than transcript; may be stale; excerpt"
+                        "may be incomplete; excerpt"))
+            "## Existing summary\nNot available.\n"))
+         (first-label "\n## Original request (excerpt)\n")
+         (recent-label "\n## Recent conversation (excerpts)\n")
+         (ending "\n\n## Next task\n[Describe what you want to do next.]\n")
+         (available (- budget (string-bytes
+                              (concat prefix summary-label first-label recent-label ending))))
+         (summary-budget (if summaryp (/ available 4) 0))
+         (first-budget (/ available 4)))
+    (when (< available 256)
+      (user-error "Continuation budget is too small for source paths; increase it"))
+    (let* ((summary
+            (when summaryp
+              (agent-recall--continuation-excerpt
+               (agent-recall--continuation-read
+                summary-file 0 (min (file-attribute-size (file-attributes summary-file))
+                                    (* 4 summary-budget)))
+               summary-budget)))
+           (original
+            (agent-recall--continuation-excerpt
+             (or (cdr first) "[Original request not found in the bounded start; consult the source.]")
+             first-budget))
+           (recent-budget (- available (string-bytes (or summary ""))
+                             (string-bytes original)))
+           (conversation
+            (if recent
+                (mapconcat
+                 (lambda (message)
+                   (agent-recall--continuation-excerpt
+                    (cdr message) (max 0 (- (/ recent-budget (length recent)) 2))))
+                 recent "\n\n")
+              (agent-recall--continuation-excerpt
+               (if (zerop agent-recall-continuation-recent-messages)
+                   "[Recent messages disabled.]"
+                 (if (string-empty-p (string-trim tail)) "[No recent messages found.]"
+                   (concat "[Partial transcript tail; no message heading in this window.]\n" tail)))
+               recent-budget))))
+      (list :prompt (concat prefix summary-label summary first-label original
+                            recent-label conversation ending)
+            :directory (plist-get metadata :directory)))))
+
+(defvar-local agent-recall--continuation-source-file nil
+  "Source transcript of a fresh session continued from transcript text.")
+
+(defun agent-recall--continuation-transcript-path (path)
+  "Return an unused transcript filename derived from PATH.
+Preserve its extension and directory.  A nil PATH disables saving."
+  (when path
+    (let ((candidate path) (number 0)
+          (base (file-name-sans-extension path))
+          (extension (or (file-name-extension path t) "")))
+      (while (file-exists-p candidate)
+        (setq number (1+ number)
+              candidate (format "%s-continued-%d%s" base number extension)))
+      candidate)))
+
+;;;###autoload
+(defun agent-recall-continue-from-transcript (file &optional choose-directory)
+  "Continue from transcript FILE in a fresh session with a chosen agent.
+Prepare a bounded, editable prompt without opening FILE or submitting it.
+No native session ID or saved preferences are reused.  The new session
+keeps its own transcript; FILE is unchanged.  With CHOOSE-DIRECTORY
+\(interactively, a prefix argument), prompt for the working directory."
+  (interactive
+   (list (if (and buffer-file-name
+                  (string-match-p "\\.\\(?:md\\|org\\)\\'" buffer-file-name))
+             buffer-file-name
+           (read-file-name "Continue from transcript: " nil nil t))
+         current-prefix-arg))
+  (let* ((file (expand-file-name file))
+         (context (agent-recall--continuation-context file))
+         (original (plist-get context :directory))
+         (directory (if (and original (file-directory-p original)) original
+                      default-directory))
+         (directory (if (or choose-directory (not (and original (file-directory-p original))))
+                        (read-directory-name "Continue in directory: " directory nil t)
+                      directory))
+         (default-directory (file-name-as-directory (expand-file-name directory)))
+         (config (or (agent-shell-select-config :prompt "Continue with agent: ")
+                     (user-error "No agent config selected")))
+         (path-function agent-shell-transcript-file-path-function)
+         (shell
+          (let ((agent-shell-transcript-file-path-function
+                 (when path-function
+                   (lambda ()
+                     (agent-recall--continuation-transcript-path (funcall path-function))))))
+            (agent-shell--start :config config :cwd default-directory
+                                :session-strategy 'new :new-session t :no-focus t))))
+    (with-current-buffer shell
+      (setq-local agent-recall--continuation-source-file file))
+    (agent-recall--display-buffer shell)
+    (agent-shell-insert :text (plist-get context :prompt) :shell-buffer shell :submit nil)
+    shell))
+
 ;;;; Stats
 
 ;;;###autoload
@@ -3952,6 +4231,11 @@ Results are displayed in the `*agent-recall-backfill*' buffer."
           (agent-recall--start-resume session-id file)
         (user-error "This transcript has no resumable session ID")))))
 
+(defun agent-recall-embark-continue (candidate)
+  "Continue transcript CANDIDATE in a fresh session with a chosen agent."
+  (when-let* ((file (agent-recall--candidate-file candidate)))
+    (agent-recall-continue-from-transcript file)))
+
 (defun agent-recall-embark-catalogue (candidate)
   "Catalogue transcript CANDIDATE's session."
   (when-let* ((file (agent-recall--candidate-file candidate)))
@@ -3969,6 +4253,7 @@ Results are displayed in the `*agent-recall-backfill*' buffer."
     (define-key map (kbd "o") #'agent-recall-embark-open-other-window)
     (define-key map (kbd "r") #'agent-recall-embark-resume)
     (define-key map (kbd "R") #'agent-recall-embark-force-resume)
+    (define-key map (kbd "n") #'agent-recall-embark-continue)
     (define-key map (kbd "k") #'agent-recall-embark-catalogue)
     map)
   "Embark actions for agent-recall transcript candidates.")

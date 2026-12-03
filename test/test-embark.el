@@ -28,6 +28,7 @@
                        ("o" . agent-recall-embark-open-other-window)
                        ("r" . agent-recall-embark-resume)
                        ("R" . agent-recall-embark-force-resume)
+                       ("n" . agent-recall-embark-continue)
                        ("k" . agent-recall-embark-catalogue)))
       (should (eq (lookup-key map (kbd (car binding))) (cdr binding))))))
 

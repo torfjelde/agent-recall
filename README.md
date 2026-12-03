@@ -259,6 +259,7 @@ If you use [embark](https://github.com/oantolin/embark), agent-recall registers 
 | `o` | Open transcript in other window |
 | `r` | Resume session (switches to existing buffer if already running) |
 | `R` | Force resume session (always starts a new buffer) |
+| `n` | Continue from transcript text with a chosen agent in a fresh session |
 | `k` | Catalogue session with a note and tags |
 
 The standard Embark actions are available too.  Use `embark-act SPC` to
@@ -383,6 +384,47 @@ Other values are `first-last` (first and last exchanges), `full` (all history),
 and `minimal` (session information only, the default). History display requires
 the agent to support `session/load`.
 
+### Continuing from transcript text
+
+Use `M-x agent-recall-continue-from-transcript` to continue an archived
+conversation with any agent, including when the original native session is
+unavailable. In transcript mode, press `n`; on Browse or search candidates,
+use Embark action `n` to avoid opening the archive. Outside a transcript
+buffer, the command prompts for a file. No session ID is required.
+
+Recall asks which agent to use, starts a fresh session in the transcript's
+original working directory, and prepares an **editable, unsent** opening
+prompt. Add your next instruction under “Next task”, then submit normally.
+Use a prefix argument to choose a different directory. If the original
+directory is missing or unavailable, Recall asks for a directory.
+
+The prompt contains the source path and original agent/directory, an existing
+summary if available, the original request, and up to six recent messages.
+Summaries are labelled as potentially incomplete, and as potentially stale
+when the transcript is newer. No summary is generated automatically.
+Selected messages retain their tool results. Large excerpts retain their
+beginning and end, with omitted text marked. The agent can search the source
+and read relevant line ranges to recover additional context.
+
+The complete prepared prompt defaults to at most **20 KiB**. Recall reads
+bounded start/end windows directly from disk without visiting the full
+transcript or summary in Emacs. Each transcript window is at most four times
+the prompt budget. A window may cut through a message or code block; if no
+message heading is visible at the end, the prompt includes a labelled partial
+tail. These excerpts provide a starting point, rather than a complete handoff.
+Markdown (including YAML headers) and Org transcripts are supported.
+
+```elisp
+(setq agent-recall-continuation-context-max-bytes (* 20 1024)) ; minimum 2048
+(setq agent-recall-continuation-recent-messages 6) ; 0 omits recent messages
+```
+
+The new session uses the chosen agent's normal settings and writes its own
+transcript, choosing an unused filename if the configured path already exists.
+The original archive stays unchanged. Its path is included in the
+opening prompt, preserving the source reference in the new conversation once
+submitted. Native resume (`r`/`R`) continues to reconnect using a session ID.
+
 ### Backfilling session IDs
 
 If you have existing transcripts from before you set up session tracking, you can retroactively match them to sessions:
@@ -404,6 +446,7 @@ Note: In my experience, Claude chats get offloaded, so there's a good chance tha
 `agent-recall-transcript-mode` keeps its default bindings:
 
 - `r` resumes, `R` forces resume, and `c` opens a clean view.
+- `n` continues from transcript text in a fresh session with a chosen agent.
 - `b` returns to the picker, `s` catalogues the session, and `q` quits.
 - `C-c C-n` / `C-c C-p` navigate user messages.
 - In Evil normal state, `C-j` / `C-k`, `]]` / `[[`, and `gj` / `gk`
@@ -437,6 +480,8 @@ quit leaves the Recall view. It does not stop the agent.
 | `agent-recall-browse-preview` | Live preview in browse via consult or ivy (default: t) |
 | `agent-recall-auto-transcript-mode` | Auto-activate transcript-mode from agent-recall commands (default: t) |
 | `agent-recall-resume-continue-transcript` | Append to original transcript on resume (default: t) |
+| `agent-recall-continuation-context-max-bytes` | Prepared continuation prompt limit (default: 20 KiB; minimum: 2048 bytes) |
+| `agent-recall-continuation-recent-messages` | Recent messages selected for continuation (default: 6) |
 | `agent-recall-claude-config-dir` | Claude CLI config directory for session matching |
 | `agent-recall-session-match-window` | Max seconds for timestamp matching (default: 120) |
 
@@ -474,6 +519,7 @@ Programmatic API:
 | `agent-recall-resume` | Resume a past session (pick from all resumable) |
 | `agent-recall-resume-current` | Resume session from current transcript (smart — switches to existing buffer) |
 | `agent-recall-force-resume-current` | Force resume, always starting a new agent-shell buffer |
+| `agent-recall-continue-from-transcript` | Prepare bounded transcript context in a fresh session with a chosen agent |
 | `agent-recall-clean-view` | Strip tool calls, show clean user/agent messages |
 | `agent-recall-next-user-message` | Jump to next user message in transcript |
 | `agent-recall-prev-user-message` | Jump to previous user message in transcript |

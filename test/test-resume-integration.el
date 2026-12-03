@@ -170,5 +170,56 @@
       (should-not (agent-recall-resume-operation-timer operation))
       (should (equal original (with-temp-buffer (insert-file-contents file) (buffer-string)))))))
 
+(ert-deftest recall-continuation-installed-new-session-with-editable-context ()
+  "Continue in a fresh session, including viewport mode, without sending."
+  (dolist (viewport '(nil t))
+    (agent-recall-resume-test--with-peer "resume"
+      (let ((agent-shell-prefer-viewport-interaction viewport)
+            ;; A custom path function must never append to the source archive.
+            (agent-shell-transcript-file-path-function (lambda () file)))
+        (setq original
+              (format (concat "**Agent:** A different agent\n"
+                              "**Working Directory:** %s\n\n---\n"
+                              "## User\nARCHIVED REQUEST\n## Agent\nARCHIVED ANSWER\n")
+                      directory))
+        (with-temp-file file (insert original))
+        (save-window-excursion
+          (cl-letf (((symbol-function 'agent-shell-select-config) (lambda (&rest _) config)))
+            (setq shell (agent-recall-continue-from-transcript file)))
+          (agent-recall-resume-test--wait
+           (lambda () (agent-shell-initialized-p :shell-buffer shell)))
+          (let ((draft (if viewport
+                           (agent-shell-viewport--buffer :shell-buffer shell :existing-only t)
+                         shell)))
+            (agent-recall-resume-test--wait
+             (lambda ()
+               (with-current-buffer draft
+                 (string-match-p "ARCHIVED REQUEST" (buffer-string)))))
+            (with-current-buffer draft
+              (should-not buffer-read-only)
+              (should (string-match-p "ARCHIVED ANSWER" (buffer-string)))
+              (should (string-match-p (regexp-quote file) (buffer-string))))
+            (when viewport
+              (with-current-buffer draft (set-buffer-modified-p nil))
+              (let ((agent-shell-viewport--clean-up nil)) (kill-buffer draft))))
+          (let ((methods (mapcar (lambda (r) (alist-get 'method r))
+                                 (agent-recall-resume-test--requests log))))
+            (should (member "session/new" methods))
+            (dolist (method '("session/load" "session/resume" "session/prompt"))
+              (should-not (member method methods))))
+          (with-current-buffer shell
+            (should (equal file agent-recall--continuation-source-file))
+            (should (equal directory default-directory))
+            (should-not (equal file agent-shell--transcript-file))
+            (agent-shell--append-transcript :text "NEW CONVERSATION TEXT\n"
+                                            :file-path agent-shell--transcript-file)
+            (should (string-match-p "NEW CONVERSATION TEXT"
+                                    (with-temp-buffer
+                                      (insert-file-contents
+                                       (buffer-local-value 'agent-shell--transcript-file shell))
+                                      (buffer-string)))))
+          (should (equal original
+                         (with-temp-buffer (insert-file-contents file) (buffer-string)))))))))
+
 (provide 'test-resume-integration)
 ;;; test-resume-integration.el ends here
